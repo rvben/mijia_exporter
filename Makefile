@@ -1,4 +1,12 @@
-.PHONY: run build build_arm deploy ssh remote_run release-snapshot release-tag
+.PHONY: ci test vet run build build_arm deploy ssh remote_run release-snapshot release-tag
+
+ci: test vet build build_arm
+
+test:
+	go test ./...
+
+vet:
+	go vet ./...
 
 run:
 	go run .
