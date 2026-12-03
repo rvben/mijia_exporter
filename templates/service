@@ -1,0 +1,11 @@
+[Unit]
+Description={{ app_name }}
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=5s
+ExecStart=/usr/local/bin/{{ app_name }} -c /etc/{{ app_name }}.yml
+
+[Install]
+WantedBy=multi-user.target

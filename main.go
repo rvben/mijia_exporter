@@ -3,223 +3,234 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
-	"strings"
 	"time"
-
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promauto"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
-
-	"gopkg.in/yaml.v2"
 
 	"github.com/go-ble/ble"
 	"github.com/go-ble/ble/linux"
+	"github.com/go-ble/ble/linux/hci/cmd"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	yaml "gopkg.in/yaml.v2"
 )
 
-var logger *log.Logger
 var metrics = make(map[string]Metric)
 
 type Metric struct {
-	Temperature float64
-	Humidity    float64
-	Voltage     float64
-}
-
-func processError(err error) {
-	fmt.Println(err)
-	os.Exit(2)
-}
-
-func readFile(cfg *Config) {
-	f, err := os.Open("config.yml")
-	if err != nil {
-		processError(err)
-	}
-	defer f.Close()
-
-	decoder := yaml.NewDecoder(f)
-	err = decoder.Decode(cfg)
-	if err != nil {
-		processError(err)
-	}
-}
-
-func printNotification(b []byte) {
-	temp := float64(bToInt(b[0:2])) / 100
-	hum := float64(b[2])
-	volt := float64(bToInt(b[3:5]))
-	m := Metric{Temperature: temp, Humidity: hum, Voltage: volt}
-	metrics["x"] = m
-}
-
-func bToInt(b []byte) int {
-	return int(binary.LittleEndian.Uint16(b))
+	Temperature int
+	Humidity    int
+	Battery     int
+	Voltage     int
+	Up          int
 }
 
 type Sensor struct {
-	MAC      string `yaml:"mac"`
-	Location string `yaml:"location"`
+	MAC        string `yaml:"mac"`
+	Location   string `yaml:"location"`
+	LastSeen   time.Time
+	Metrics    []Metric
+	LastMetric Metric
+}
+
+func (s *Sensor) resetMetrics() {
+	s.Metrics = nil
 }
 
 type Config struct {
 	Sensors []Sensor `yaml:"sensors"`
 }
 
-func FindDevice(slice []Sensor, val string) bool {
-	for _, item := range slice {
-		if item.MAC == val {
-			return true
-		}
-	}
-	return false
-}
-
-func saveToMetricFunc(ch *chan Metric) func([]byte) {
-	return func(b []byte) {
-		temp := float64(bToInt(b[0:2])) / 100
-		hum := float64(b[2])
-		volt := float64(bToInt(b[3:5]))
-		m := Metric{Temperature: temp, Humidity: hum, Voltage: volt}
-		*ch <- m
-	}
-}
-
-func getMetric(sensor Sensor) (Metric, error) {
-	var sd time.Duration = 20 * time.Second
-
-	logger.Printf("Getting metric for %s, %s", sensor.MAC, sensor.Location)
-	filter := func(a ble.Advertisement) bool {
-		return strings.ToLower(sensor.MAC) == a.Addr().String()
-	}
-
-	ctx := ble.WithSigHandler(context.WithTimeout(context.Background(), sd))
-	cln, err := ble.Connect(ctx, filter)
-	if err != nil {
-		logger.Fatalf("Can't connect : %s", err)
-	}
-
-	logger.Printf("Connected : %s", cln.Conn().RemoteAddr())
-
-	done := make(chan struct{})
-
-	// Normally, the connection is disconnected by us after our exploration.
-	// However, it can be asynchronously disconnected by the remote peripheral.
-	// So we wait(detect) the disconnection in the go routine.
-	go func() {
-		<-cln.Disconnected()
-		fmt.Printf("[ %s ] is disconnected \n", cln.Addr())
-		close(done)
-	}()
-
-	logger.Printf("Discovering profile...\n")
-	p, err := cln.DiscoverProfile(true)
-	if err != nil {
-		return Metric{}, err
-	}
-
-	c := p.FindCharacteristic(ble.NewCharacteristic(ble.MustParse("ebe0ccc17a0a4b0c8a1a6ff2997da3a6")))
-
-	ch := make(chan Metric, 3)
-
-	err = cln.Subscribe(c, false, saveToMetricFunc(&ch))
-	if err != nil {
-		return Metric{}, err
-	}
-
-	var ms = []Metric{<-ch, <-ch, <-ch}
-
-	logger.Printf("Retrieved %d metrics.", len(ms))
-	logger.Printf("Ready with getting metric: %#v", ms)
-	averageMetric := averageMetrics(ms)
-	logger.Printf("Results in metric:  %#v", averageMetric)
-
-	cln.CancelConnection()
-	<-done
-	return averageMetric, err
-}
-
-func averageMetrics(ms []Metric) Metric {
-	var totalTemp, totalHum, totalVolt float64
-	var amount = float64(len(ms))
-	for _, m := range ms {
-		totalTemp = totalTemp + m.Temperature
-		totalHum = totalHum + m.Humidity
-		totalVolt = totalVolt + m.Voltage
-	}
-	m := Metric{Temperature: totalTemp / amount, Humidity: totalHum / amount, Voltage: totalVolt / amount}
-	return m
-}
-
-func main() {
-	f, err := os.OpenFile("mijia_exporter.log",
-		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		log.Println(err)
-	}
-	defer f.Close()
-	logger = log.New(f, "", log.LstdFlags)
-
-	var cfg Config
-	readFile(&cfg)
-
-	logger.Println("Starting..")
-	d, err := linux.NewDevice()
-	if err != nil {
-		logger.Fatal("Can't create new device:", err)
-	}
-	logger.Println("Device created.")
-	ble.SetDefaultDevice(d)
-
-	recordMetrics(&cfg)
-
-	logger.Println("Starting server at :2112")
-	http.Handle("/metrics", promhttp.Handler())
-	http.ListenAndServe(":2112", nil)
-}
-
-func recordMetrics(cfg *Config) {
-	go func() {
-		for {
-			for _, s := range cfg.Sensors {
-				m, err := getMetric(s)
-				if err != nil {
-					logger.Printf("ERROR [%s]: %s", s.MAC, err)
-					continue
-				}
-				metrics[s.MAC] = m
-				temperature.WithLabelValues(s.Location).Set(m.Temperature)
-				humidity.WithLabelValues(s.Location).Set(m.Humidity)
-				voltage.WithLabelValues(s.Location).Set(m.Voltage)
-			}
-			time.Sleep(600 * time.Second)
-		}
-	}()
-}
+var sensors = map[string]Sensor{}
+var verbose = flag.Bool("v", false, "Verbose output")
 
 var (
 	temperature = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "mijia_temperature",
 		Help: "The temperature in °C",
 	}, []string{
-		// To which sensor does these metrics belong?
 		"location",
 	})
 	humidity = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "mijia_humidity",
 		Help: "The humidity in %",
 	}, []string{
-		// To which sensor does these metrics belong?
+		"location",
+	})
+	battery = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "mijia_battery",
+		Help: "The battery level in %",
+	}, []string{
 		"location",
 	})
 	voltage = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "mijia_voltage",
 		Help: "The voltage in mV",
 	}, []string{
-		// To which sensor does these metrics belong?
+		"location",
+	})
+	up = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "mijia_up",
+		Help: "The up/down state",
+	}, []string{
 		"location",
 	})
 )
+
+func readFile(filePath string, cfg *Config) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		log.Fatalln(err)
+	}
+	defer f.Close()
+
+	decoder := yaml.NewDecoder(f)
+	err = decoder.Decode(cfg)
+	if err != nil {
+		log.Fatalln(err)
+	}
+}
+
+func advHandler(a ble.Advertisement) {
+	if sensor, found := sensors[a.Addr().String()]; found && len(a.ServiceData()) > 0 &&
+		len(a.ServiceData()[0].Data) > 10 {
+
+		mac := a.Addr().String()
+		data := a.ServiceData()[0].Data
+		temp := int(binary.BigEndian.Uint16(data[6:8]))
+		humidity := int(data[8])
+		battery := int(data[9])
+		batteryMv := int(binary.BigEndian.Uint16(data[10:12]))
+
+		metric := Metric{Temperature: temp, Humidity: humidity, Battery: battery, Voltage: batteryMv, Up: 1}
+		sensor.Metrics = append(sensor.Metrics, metric)
+		sensor.LastMetric = metric
+		sensor.LastSeen = time.Now()
+
+		sensors[mac] = sensor
+
+		if *verbose {
+			fmt.Printf("%s : T[%d°] - H[%d%%] - B[%d%%] - BmV[%d]\n", mac, temp, humidity, battery, batteryMv)
+		}
+		return
+	}
+}
+
+func getAvgMetric(metrics []Metric) *Metric {
+	if len(metrics) == 0 {
+		return &Metric{}
+	}
+	l := len(metrics)
+	totalTemp := 0
+	totalHumidity := 0
+	totalBattery := 0
+	totalVoltage := 0
+	for _, metric := range metrics {
+		totalTemp = totalTemp + metric.Temperature
+		totalHumidity = totalHumidity + metric.Humidity
+		totalBattery = totalBattery + metric.Battery
+		totalVoltage = totalVoltage + metric.Voltage
+	}
+	m := Metric{Temperature: totalTemp / l, Humidity: totalHumidity / l, Battery: totalBattery / l, Voltage: totalVoltage / l}
+
+	return &m
+}
+
+func registerMetric(loc string, m Metric) {
+	if m.Up == 1 {
+		temperature.WithLabelValues(loc).Set(float64(m.Temperature) / 10)
+		humidity.WithLabelValues(loc).Set(float64(m.Humidity))
+		battery.WithLabelValues(loc).Set(float64(m.Battery))
+		voltage.WithLabelValues(loc).Set(float64(m.Voltage))
+		up.WithLabelValues(loc).Set(float64(m.Up))
+	} else {
+		temperature.Delete(prometheus.Labels{"location": loc})
+		humidity.Delete(prometheus.Labels{"location": loc})
+		battery.Delete(prometheus.Labels{"location": loc})
+		voltage.Delete(prometheus.Labels{"location": loc})
+		up.WithLabelValues(loc).Set(float64(m.Up))
+	}
+}
+
+func setMetrics() {
+	for _, sensor := range sensors {
+		// m := getAvgMetric(sensor.Metrics)
+		m := sensor.LastMetric
+		registerMetric(sensor.Location, m)
+		sensor.resetMetrics()
+	}
+}
+
+func metricsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setMetrics()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func checkSensorLastSeen(sensor Sensor) {
+	if time.Since(sensor.LastSeen) > 5*time.Minute {
+		sensor.LastMetric = Metric{Up: 0}
+	}
+}
+
+func main() {
+	configFile := flag.String("c", "config.yml", "Configuration file")
+	port := flag.String("p", "2115", "Server port")
+	flag.Parse()
+
+	var cfg Config
+	readFile(*configFile, &cfg)
+
+	for _, sensor := range cfg.Sensors {
+		sensors[sensor.MAC] = Sensor{Location: sensor.Location}
+	}
+
+	d, err := linux.NewDevice()
+	if err != nil {
+		log.Fatalf("Can't get device: %s\n", err.Error())
+		os.Exit(1)
+	}
+
+	if err := d.HCI.Send(&cmd.LESetScanParameters{
+		LEScanType:           0x00,   // 0x00: passive
+		LEScanInterval:       0x4000, // 0x0004 - 0x4000; N * 0.625msec
+		LEScanWindow:         0x4000, // 0x0004 - 0x4000; N * 0.625msec
+		OwnAddressType:       0x00,   // 0x00: public
+		ScanningFilterPolicy: 0x00,   // 0x00: accept all
+	}, nil); err != nil {
+		log.Fatalf("Can't set scan parameters: %s\n", err.Error())
+	}
+
+	go func() {
+		for {
+			ctx := ble.WithSigHandler(context.WithTimeout(
+				context.Background(), 10*time.Minute))
+
+			err = d.Scan(ctx, true, advHandler)
+
+			if err != nil && err != context.DeadlineExceeded {
+				log.Fatalf("Error with scan: %s\n", err.Error())
+			}
+		}
+	}()
+
+	// Every minute check if the sensor is still up
+	go func() {
+		time.Sleep(1 * time.Minute)
+		for _, sensor := range sensors {
+			checkSensorLastSeen(sensor)
+		}
+	}()
+
+	log.Printf("Starting server at :%s\n", *port)
+	http.Handle("/metrics", metricsMiddleware(promhttp.Handler()))
+	err = http.ListenAndServe(fmt.Sprintf(":%s", *port), nil)
+	if err != nil {
+		log.Fatalln(err)
+	}
+}

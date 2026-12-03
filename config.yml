@@ -1,7 +1,20 @@
+---
 sensors:
-  - mac: a4:c1:38:8f:3a:b4
-    location: Bedroom
-  - mac: a4:c1:38:0c:a2:82 
+  - mac: 02:00:00:00:00:01
     location: Attic
-  - mac: a4:c1:38:47:73:3a
-    location: Kids Bedroom
+  - mac: 02:00:00:00:00:09
+    location: Bathroom
+  - mac: 02:00:00:00:00:02
+    location: Living Room
+  - mac: 02:00:00:00:00:04
+    location: Kids Bedroom 1
+  - mac: 02:00:00:00:00:07
+    location: Kids Bedroom 2
+  - mac: 02:00:00:00:00:08
+    location: Washing Room
+  - mac: 02:00:00:00:00:06
+    location: Bedroom
+  - mac: 02:00:00:00:00:05
+    location: Garage
+  - mac: 02:00:00:00:00:03
+    location: Toilet
