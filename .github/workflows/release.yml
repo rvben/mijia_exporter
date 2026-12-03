@@ -14,14 +14,22 @@ jobs:
           fetch-depth: 0
       -
         name: Set up Go
-        uses: actions/setup-go@bfdd3570ce990073878bf10f6b2d79082de49492 # v2.2.0
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: 1.15
+          go-version-file: go.mod
       -
-        name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@b953231f81b8dfd023c58e0854a721e35037f28b # v2.9.1
+        name: Install GoReleaser
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
-          version: latest
-          args: release --rm-dist
+          version: v2.20.3
+          install-only: true
+      -
+        name: Build snapshot
+        if: github.ref_type != 'tag'
+        run: make release-snapshot
+      -
+        name: Release tagged version
+        if: github.ref_type == 'tag'
+        run: make release-tag
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
